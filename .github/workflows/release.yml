@@ -1,0 +1,143 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) ibis inc. / Zenith Office contributors
+name: Release Zenith Office
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.8.10-zenith.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: meta
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set build version
+        shell: bash
+        run: |
+          v="${{ needs.meta.outputs.version }}"
+          num_v="${v%%-*}"
+          printf 'Windows\t%s\nmacOS\t%s\nwasm\t%s\nLinux\t%s\n' "$num_v" "$num_v" "$num_v" "$num_v" > crates/build-version.txt
+
+      - name: Build Windows binaries
+        shell: bash
+        run: |
+          source scripts/dist-profile.sh
+          CARGO_TARGET_DIR=target/dist cargo build --release --locked -p ibis-office-app -p ibis-office-updater
+
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          $v = "${{ needs.meta.outputs.version }}"
+          $stage = "target/dist/stage/ibisOffice"
+          New-Item -ItemType Directory -Force -Path "$stage/Resources/artborders" | Out-Null
+          Copy-Item "target/dist/release/ibisOffice.exe" "$stage/ibisOffice.exe"
+          Copy-Item "target/dist/release/ibisOfficeUpdater.exe" "$stage/ibisOfficeUpdater.exe"
+          Copy-Item "LICENSE", "NOTICE", "COMMERCIAL-LICENSE.md" "$stage/"
+          Copy-Item "crates/ibis-formats/data/artborders/OfficeOpenXML-WordprocessingMLArtBorders.zip", "crates/ibis-formats/data/artborders/ECMA-NOTICE.txt" "$stage/Resources/artborders/"
+          $zipName = "ibisOffice-$v-Windows.zip"
+          $zenithZip = "ZenithOffice-$v-Windows-x64.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath "target/dist/$zipName" -Force
+          Copy-Item "target/dist/$zipName" "target/dist/$zenithZip" -Force
+          $hash = (Get-FileHash "target/dist/$zipName" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Out-File -Encoding ascii "target/dist/$zipName.sha256"
+          "$hash  $zenithZip" | Out-File -Encoding ascii "target/dist/$zenithZip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dist
+          path: |
+            target/dist/ibisOffice-*-Windows.zip
+            target/dist/ibisOffice-*-Windows.zip.sha256
+            target/dist/ZenithOffice-*-Windows-x64.zip
+            target/dist/ZenithOffice-*-Windows-x64.zip.sha256
+
+  macos:
+    needs: meta
+    name: macOS (arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set build version
+        run: |
+          v="${{ needs.meta.outputs.version }}"
+          num_v="${v%%-*}"
+          printf 'Windows\t%s\nmacOS\t%s\nwasm\t%s\nLinux\t%s\n' "$num_v" "$num_v" "$num_v" "$num_v" > crates/build-version.txt
+
+      - name: Build macOS app bundle
+        run: scripts/bundle-macos.sh --release
+
+      - name: Package macOS zip
+        run: |
+          v="${{ needs.meta.outputs.version }}"
+          cd target/release
+          zip -r -y "../ibisOffice-$v-macOS.zip" ibisOffice.app
+          cd ..
+          shasum -a 256 "ibisOffice-$v-macOS.zip" > "ibisOffice-$v-macOS.zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dist
+          path: |
+            target/ibisOffice-*-macOS.zip
+            target/ibisOffice-*-macOS.zip.sha256
+
+  publish:
+    needs: [meta, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Zenith Office $TAG" --notes "Zenith Office release (Powered by ibisOffice, AGPL-3.0-only)."
+          gh release upload "$TAG" artifacts/* --clobber
