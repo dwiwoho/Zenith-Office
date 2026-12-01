@@ -134,10 +134,12 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.meta.outputs.tag }}
-        run: |
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Zenith Office $TAG" --notes "Zenith Office release (Powered by ibisOffice, AGPL-3.0-only)."
-          gh release upload "$TAG" artifacts/* --clobber
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: Zenith Office ${{ needs.meta.outputs.tag }}
+          body: "Zenith Office release (Zenith Doc, Zenith Sheets, Zenith Slide — Powered by ibisOffice, AGPL-3.0-only)."
+          draft: false
+          prerelease: false
+          files: artifacts/*
