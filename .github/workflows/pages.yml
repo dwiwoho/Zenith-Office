@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) ibis inc. / Zenith Office contributors
+name: Deploy Zenith Office Web (Wasm + WebGPU)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Install Rust nightly for wasm32
+        run: |
+          TOOLCHAIN="nightly-2026-09-17"
+          if ! rustup toolchain install "$TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown; then
+            TOOLCHAIN="nightly"
+            rustup toolchain install "$TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          fi
+          echo "WEB_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+
+      - name: Install wasm-bindgen-cli
+        run: |
+          WB_VER=$(python3 -c "import re,pathlib; t=pathlib.Path('Cargo.lock').read_text(); m=re.search(r'name = \"wasm-bindgen\"\nversion = \"([^\"]+)\"', t); print(m.group(1))")
+          echo "Installing wasm-bindgen-cli $WB_VER"
+          cargo install --locked wasm-bindgen-cli --version "$WB_VER" || cargo install wasm-bindgen-cli --version "$WB_VER"
+
+      - name: Build wasm module (release)
+        run: |
+          source scripts/dist-profile.sh
+          RUSTUP_TOOLCHAIN="$WEB_TOOLCHAIN" CARGO_TARGET_DIR=target/dist cargo rustc \
+            -p ibis-office-app --lib --crate-type cdylib --target wasm32-unknown-unknown --release -- \
+            -C link-arg=-zstack-size=8388608
+          wasm-bindgen target/dist/wasm32-unknown-unknown/release/ibis_office_app.wasm \
+            --out-dir www/pkg --target web
+          stat -c %s www/pkg/ibis_office_app_bg.wasm > www/pkg/ibis_office_app_bg.wasm.size
+
+      - name: Build TypeScript loader and copy assets
+        run: |
+          VER=$(awk -F'\t' '$1 == "wasm" { sub(/\r$/, "", $2); print $2 }' crates/build-version.txt)
+          printf "export const APP_VERSION = '%s';\n" "$VER" > www/build-info.ts
+          npx tsc -p www
+          ASSETS_DIR=$(cargo metadata --format-version 1 | python3 -c '
+          import json, os, sys
+          meta = json.load(sys.stdin)
+          pkg = next(p for p in meta["packages"] if p["name"] == "gpui-kit-assets")
+          print(os.path.join(os.path.dirname(pkg["manifest_path"]), "assets"))')
+          mkdir -p www/assets/artborders
+          rm -rf www/assets/icons
+          cp -R "$ASSETS_DIR/icons" www/assets/icons
+          unzip -q -o crates/ibis-formats/data/artborders/OfficeOpenXML-WordprocessingMLArtBorders.zip -d www/assets/artborders
+          cp crates/ibis-formats/data/artborders/ECMA-NOTICE.txt www/assets/artborders/
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: www
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    needs: build-web
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
